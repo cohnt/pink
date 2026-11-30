@@ -8,7 +8,6 @@
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
-import numpy.typing as npt
 import pinocchio as pin
 
 from ..exceptions import FrameNotFound, LimitDefinitionError
@@ -175,8 +174,8 @@ class SupportPolygonLimit(Limit):
         self,
         model: pin.Model,
         frame: str,
-        A: npt.ArrayLike,
-        b: npt.ArrayLike,
+        A: np.ndarray,
+        b: np.ndarray,
         margin: float = 0.0,
         gain: float = 1.0,
         clamp_violated: bool = False,
@@ -252,7 +251,7 @@ class SupportPolygonLimit(Limit):
         cls,
         model: pin.Model,
         frame: str,
-        vertices: npt.ArrayLike,
+        vertices: np.ndarray,
         **kwargs,
     ) -> "SupportPolygonLimit":
         """Create the limit from the vertices of the support polygon.
