@@ -5,28 +5,36 @@
 
 """Support polygon (static stability) limit."""
 
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 import pinocchio as pin
 
-from ..exceptions import FrameNotFound, LimitDefinitionError
+from ..exceptions import (
+    FrameNotFound,
+    FrameNotVertical,
+    LimitDefinitionError,
+)
 from .limit import Limit
 
 if TYPE_CHECKING:
     from ..configuration import Configuration
 
 
+# Largest angle between the polygon frame's z axis and the upward vertical.
+_MAX_FRAME_TILT = np.deg2rad(1.0)  # [rad]
+
+
 def _convex_hull_halfspaces(
-    vertices: np.ndarray,
+    points: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return the half-spaces ``A p <= b`` of the convex hull of 2D points.
 
-    Uses Andrew's monotone chain. Each row of ``A`` is a unit outward normal,
-    so ``b - A p`` is the distance from ``p`` to each edge's line.
+    Each row of ``A`` is a unit outward normal, so ``b - A p`` is the distance
+    from ``p`` to each edge's line.
 
     Args:
-        vertices: Points, shape (n, 2).
+        points: Points, shape (n, 2).
 
     Returns:
         Pair ``(A, b)`` of normals and offsets.
@@ -34,47 +42,34 @@ def _convex_hull_halfspaces(
     Raises:
         LimitDefinitionError: If the points do not span a polygon.
     """
-    pts = np.unique(vertices, axis=0)
-    pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
+    # Imported here: scipy.spatial is slow to import.
+    # pylint: disable-next=import-outside-toplevel,no-name-in-module
+    from scipy.spatial import ConvexHull
 
-    def cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
-        return float(
-            (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-        )
-
-    lower: List[np.ndarray] = []
-    for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
-            lower.pop()
-        lower.append(p)
-    upper: List[np.ndarray] = []
-    for p in pts[::-1]:
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
-            upper.pop()
-        upper.append(p)
-    hull = np.array(lower[:-1] + upper[:-1])  # Counter-clockwise.
-    if len(hull) < 3:
+    try:
+        hull = ConvexHull(points)
+    # Qhull errors derive from RuntimeError; no points at all is a ValueError.
+    except (RuntimeError, ValueError) as exc:
         raise LimitDefinitionError(
-            "SupportPolygonLimit vertices must contain at least 3 "
+            "SupportPolygonLimit points must contain at least 3 "
             "non-collinear points"
-        )
-
-    edges = np.roll(hull, -1, axis=0) - hull
-    # For a counter-clockwise polygon, (dy, -dx) is the outward normal.
-    A = np.stack([edges[:, 1], -edges[:, 0]], axis=1)
-    A /= np.linalg.norm(A, axis=1, keepdims=True)
-    b = np.einsum("ij,ij->i", A, hull)
-    return A, b
+        ) from exc
+    # Rows of hull.equations are [n, c] with n^T p + c <= 0 and unit n.
+    return hull.equations[:, :2], -hull.equations[:, 2]
 
 
 class SupportPolygonLimit(Limit):
     r"""Keep the center of mass (CoM) above a support polygon.
 
     A robot standing on the ground is statically stable when the projection of
-    its CoM along gravity lies inside its support polygon, the convex hull of
-    its ground contacts. This limit keeps the CoM :math:`c(q)` of the whole
-    model at least a margin :math:`m` inside a convex polygon
-    :math:`\{p : A p \leq b\}` given in the xy plane of a frame :math:`F`.
+    its CoM along gravity lies inside its support polygon. When all contacts
+    lie on a common horizontal plane, such as a flat floor, the support
+    polygon is the convex hull of the contact points. (Otherwise friction
+    limits come into play and the support polygon is more complex to compute;
+    that case is not supported.) This limit keeps the CoM :math:`c(q)` of the
+    whole model at least a margin :math:`m` inside a convex polygon
+    :math:`\{p : A p \leq b\}` given in the xy plane of a frame :math:`F`,
+    whose z axis must point up, against gravity.
 
     Let :math:`p_F(q)` and :math:`R_F(q)` be the position and orientation of
     :math:`F` in the world, and let :math:`a_i^T p \leq b_i` be the polygon's
@@ -110,7 +105,9 @@ class SupportPolygonLimit(Limit):
         The polygon is projected along :math:`F`'s z axis. Choose a frame
         whose z axis points against gravity, e.g. a frame on a wheeled base
         that drives on flat ground, or ``"universe"`` for a floating-base
-        robot, with the polygon given in world coordinates.
+        robot, with the polygon given in world coordinates. The limit raises
+        :class:`pink.exceptions.FrameNotVertical` when the z axis tilts more
+        than 1 degree from the vertical.
 
     .. note::
 
@@ -140,16 +137,17 @@ class SupportPolygonLimit(Limit):
         gain: Gain :math:`\gamma` in (0, 1].
         clamp_violated: If True, rows that are already violated are only kept
             from getting worse.
+        up: Unit vector pointing against gravity in the world frame.
 
     Example:
 
     .. code-block:: python
 
         # A square support polygon, 0.4 m wide, around the "base" frame.
-        limit = SupportPolygonLimit.from_vertices(
+        limit = SupportPolygonLimit.from_coplanar_contact_points(
             model,
             frame="base",
-            vertices=[[0.2, 0.2], [-0.2, 0.2], [-0.2, -0.2], [0.2, -0.2]],
+            points=[[0.2, 0.2], [-0.2, 0.2], [-0.2, -0.2], [0.2, -0.2]],
             margin=0.02,
         )
         # A limits list replaces solve_ik's defaults, so keep them.
@@ -169,6 +167,7 @@ class SupportPolygonLimit(Limit):
     margin: float
     gain: float
     clamp_violated: bool
+    up: np.ndarray
 
     def __init__(
         self,
@@ -203,7 +202,7 @@ class SupportPolygonLimit(Limit):
         Raises:
             FrameNotFound: If the frame is not in the model.
             LimitDefinitionError: If the polygon, margin or gain is invalid,
-                or the model has no mass.
+                or the model has no mass or no gravity.
         """
         name = self.__class__.__name__
         A = np.asarray(A, dtype=np.float64)
@@ -234,6 +233,9 @@ class SupportPolygonLimit(Limit):
             )
         if pin.computeTotalMass(model) <= 0.0:
             raise LimitDefinitionError(f"{name} model has no mass")
+        gravity = model.gravity.linear
+        if np.linalg.norm(gravity) == 0.0:
+            raise LimitDefinitionError(f"{name} model has no gravity")
         if not model.existFrame(frame):
             raise FrameNotFound(frame, model.frames)
 
@@ -245,39 +247,42 @@ class SupportPolygonLimit(Limit):
         self.margin = float(margin)
         self.gain = float(gain)
         self.clamp_violated = clamp_violated
+        self.up = -gravity / np.linalg.norm(gravity)
 
     @classmethod
-    def from_vertices(
+    def from_coplanar_contact_points(
         cls,
         model: pin.Model,
         frame: str,
-        vertices: np.ndarray,
+        points: np.ndarray,
         **kwargs,
     ) -> "SupportPolygonLimit":
-        """Create the limit from the vertices of the support polygon.
+        """Create the limit from contact points on a common horizontal plane.
+
+        The support polygon is then the convex hull of the contact points,
+        e.g. the wheels and casters of a mobile base on a flat floor.
 
         Args:
             model: Pinocchio model.
-            frame: Name of the frame the vertices are given in.
-            vertices: Points in the frame's xy plane, shape (n, 2), in any
-                order. The polygon is their convex hull, which needs at least
-                3 non-collinear points.
+            frame: Name of the frame the points are given in. Its z axis
+                must point up, against gravity.
+            points: Contact points in the frame's xy plane, shape (n, 2), in
+                any order. Points inside the hull are allowed. The polygon
+                needs at least 3 non-collinear points.
             kwargs: Remaining arguments of :class:`SupportPolygonLimit`.
 
         Returns:
             The support polygon limit.
         """
-        vertices = np.asarray(vertices, dtype=np.float64)
-        if vertices.ndim != 2 or vertices.shape[1] != 2:
+        points = np.asarray(points, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 2:
             raise LimitDefinitionError(
-                f"{cls.__name__} vertices must have shape (n, 2), "
-                f"got {vertices.shape}"
+                f"{cls.__name__} points must have shape (n, 2), "
+                f"got {points.shape}"
             )
-        if not np.all(np.isfinite(vertices)):
-            raise LimitDefinitionError(
-                f"{cls.__name__} vertices must be finite"
-            )
-        A, b = _convex_hull_halfspaces(vertices)
+        if not np.all(np.isfinite(points)):
+            raise LimitDefinitionError(f"{cls.__name__} points must be finite")
+        A, b = _convex_hull_halfspaces(points)
         return cls(model, frame, A, b, **kwargs)
 
     def compute_distances(self, configuration: "Configuration") -> np.ndarray:
@@ -289,6 +294,10 @@ class SupportPolygonLimit(Limit):
         Returns:
             Distances :math:`d(q)` in meters, shape (k,). Negative entries are
             edges the CoM lies outside of.
+
+        Raises:
+            FrameNotVertical: If the frame's z axis tilts too far from the
+                vertical.
         """
         com = pin.centerOfMass(
             self.model, configuration.data, configuration.q, False
@@ -300,8 +309,24 @@ class SupportPolygonLimit(Limit):
     ) -> np.ndarray:
         """Compute distances for a given world-frame CoM."""
         placement = configuration.data.oMf[self.frame_id]
+        self._check_vertical(placement.rotation)
         com_F = placement.rotation.T @ (com - placement.translation)
         return self.b - self.A @ com_F[:2]
+
+    def _check_vertical(self, rotation: np.ndarray) -> None:
+        """Check that the frame's z axis points up, against gravity.
+
+        Args:
+            rotation: Orientation of the frame in the world.
+
+        Raises:
+            FrameNotVertical: If the z axis tilts more than the tolerance.
+        """
+        cos_tilt = float(np.clip(rotation[:, 2] @ self.up, -1.0, 1.0))
+        if cos_tilt < np.cos(_MAX_FRAME_TILT):
+            raise FrameNotVertical(
+                self.frame, np.arccos(cos_tilt), _MAX_FRAME_TILT
+            )
 
     def compute_qp_inequalities(
         self,
@@ -319,6 +344,10 @@ class SupportPolygonLimit(Limit):
             Pair :math:`(G, h)` with :math:`G = A S J_{c/F}` and
             :math:`h = \gamma (d - m)`, or with :math:`h` clamped at zero if
             ``clamp_violated`` is set. ``None`` for an empty polygon.
+
+        Raises:
+            FrameNotVertical: If the frame's z axis tilts too far from the
+                vertical.
         """
         del dt  # Unused.
         if self.A.shape[0] == 0:

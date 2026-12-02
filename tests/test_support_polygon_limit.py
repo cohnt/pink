@@ -6,12 +6,17 @@
 """Tests for the support polygon limit."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import pinocchio as pin
 
 from pink import Configuration, solve_ik
-from pink.exceptions import FrameNotFound, LimitDefinitionError
+from pink.exceptions import (
+    FrameNotFound,
+    FrameNotVertical,
+    LimitDefinitionError,
+)
 from pink.limits import SupportPolygonLimit
 from pink.tasks import ComTask
 
@@ -111,11 +116,17 @@ class TestSupportPolygonLimit(unittest.TestCase):
     def _configuration(model: pin.Model, q: np.ndarray) -> Configuration:
         return Configuration(model, model.createData(), q)
 
+    @staticmethod
+    def _weightless(model: pin.Model) -> pin.Model:
+        model = pin.Model(model)
+        model.gravity = pin.Motion.Zero()
+        return model
+
     def _mobile_q(self, x, y, yaw, j1, j2) -> np.ndarray:
         return np.array([x, y, np.cos(yaw), np.sin(yaw), j1, j2])
 
     def _mobile_limit(self, **kwargs) -> SupportPolygonLimit:
-        return SupportPolygonLimit.from_vertices(
+        return SupportPolygonLimit.from_coplanar_contact_points(
             self.mobile, "support", _SQUARE, **kwargs
         )
 
@@ -143,6 +154,10 @@ class TestSupportPolygonLimit(unittest.TestCase):
             lambda: SupportPolygonLimit(model, "support", A, b, gain=1.5),
             # A model without mass.
             lambda: SupportPolygonLimit(pin.Model(), "universe", A, b),
+            # A model without gravity.
+            lambda: SupportPolygonLimit(
+                self._weightless(model), "support", A, b
+            ),
             # Mass only in the root link, which Pinocchio's CoM leaves out.
             lambda: SupportPolygonLimit(
                 pin.buildModelFromXML(
@@ -159,20 +174,20 @@ class TestSupportPolygonLimit(unittest.TestCase):
         with self.assertRaises(FrameNotFound):
             SupportPolygonLimit(self.mobile, "missing", A, b)
 
-    def test_from_vertices_matches_polygon(self):
-        """The convex hull of the vertices is the polygon, in any order."""
+    def test_from_contact_points_matches_polygon(self):
+        """The convex hull of the points is the polygon, in any order."""
         rng = np.random.default_rng(0)
         points = rng.uniform(-0.3, 0.3, (200, 2))
         inside = np.all(np.abs(points) <= 0.2, axis=1)
         # Clockwise, counter-clockwise, and with an interior and repeated
-        # vertex.
-        for vertices in (
+        # point.
+        for contact_points in (
             _SQUARE,
             _SQUARE[::-1],
             np.vstack([_SQUARE, [0, 0]] * 2),
         ):
-            limit = SupportPolygonLimit.from_vertices(
-                self.mobile, "support", vertices
+            limit = SupportPolygonLimit.from_coplanar_contact_points(
+                self.mobile, "support", contact_points
             )
             self.assertEqual(limit.A.shape, (4, 2))
             np.testing.assert_allclose(np.linalg.norm(limit.A, axis=1), 1.0)
@@ -180,16 +195,17 @@ class TestSupportPolygonLimit(unittest.TestCase):
                 np.all(points @ limit.A.T <= limit.b, axis=1), inside
             )
 
-    def test_from_vertices_rejects_degenerate_polygons(self):
-        """Fewer than 3 non-collinear vertices raise."""
-        for vertices in (
+    def test_from_contact_points_rejects_degenerate_polygons(self):
+        """Fewer than 3 non-collinear points raise."""
+        for contact_points in (
             [[0, 0], [1, 0]],
             [[0, 0], [1, 0], [2, 0]],
             [[0, 0, 0]],
+            np.zeros((0, 2)),
         ):
             with self.assertRaises(LimitDefinitionError):
-                SupportPolygonLimit.from_vertices(
-                    self.mobile, "support", vertices
+                SupportPolygonLimit.from_coplanar_contact_points(
+                    self.mobile, "support", contact_points
                 )
 
     def test_empty_polygon_is_inactive(self):
@@ -234,7 +250,8 @@ class TestSupportPolygonLimit(unittest.TestCase):
         """Distances, h and G are right in a tilted, offset frame.
 
         The frame is tilted and offset from its joint, the polygon is
-        asymmetric, and the reference is an independent computation.
+        asymmetric, and the reference is an independent computation. The math
+        holds in any frame, so the check that the frame is vertical is lifted.
         """
         model = pin.Model(self.mobile)
         j1 = model.getJointId("j1")
@@ -257,6 +274,11 @@ class TestSupportPolygonLimit(unittest.TestCase):
         )
         q0 = self._mobile_q(0.3, -0.1, 0.5, 0.4, -0.7)
         configuration = self._configuration(model, q0)
+        patcher = mock.patch(
+            "pink.limits.support_polygon_limit._MAX_FRAME_TILT", np.pi
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         data = model.createData()
         com = pin.centerOfMass(model, data, q0)
@@ -287,6 +309,42 @@ class TestSupportPolygonLimit(unittest.TestCase):
             (d[0] - d[1]) / (2 * eps), -G @ dq, atol=1e-8
         )
 
+    def test_tilted_frame_raises(self):
+        """A frame whose z axis tilts more than 1 degree raises."""
+        limit = SupportPolygonLimit.from_coplanar_contact_points(
+            self.floating, "torso", _SQUARE
+        )
+        q = pin.neutral(self.floating)
+        for angle_deg, raises in ((0.5, False), (2.0, True), (180.0, True)):
+            rotation = pin.rpy.rpyToMatrix(0.0, np.deg2rad(angle_deg), 0.0)
+            q[3:7] = pin.Quaternion(rotation).coeffs()
+            configuration = self._configuration(self.floating, q)
+            for compute in (
+                lambda: limit.compute_distances(configuration),
+                lambda: limit.compute_qp_inequalities(configuration, 0.1),
+            ):
+                if raises:
+                    with self.assertRaises(FrameNotVertical) as context:
+                        compute()
+                    self.assertEqual(context.exception.frame, "torso")
+                    self.assertAlmostEqual(
+                        np.rad2deg(context.exception.tilt), angle_deg
+                    )
+                else:
+                    compute()
+
+    def test_up_follows_gravity(self):
+        """The upward vertical is opposite to the model's gravity."""
+        model = pin.Model(self.floating)
+        model.gravity = pin.Motion(np.array([0.0, 0.0, 3.0]), np.zeros(3))
+        limit = SupportPolygonLimit.from_coplanar_contact_points(
+            model, "universe", _SQUARE
+        )
+        np.testing.assert_allclose(limit.up, [0.0, 0.0, -1.0])
+        configuration = self._configuration(model, pin.neutral(model))
+        with self.assertRaises(FrameNotVertical):
+            limit.compute_distances(configuration)
+
     def test_jacobian_matches_finite_differences(self):
         """G dq is the first-order decrease of the distances along dq.
 
@@ -306,7 +364,7 @@ class TestSupportPolygonLimit(unittest.TestCase):
                 self._mobile_q(0.3, -0.1, 0.5, 0.4, -0.7),
             ),
             (
-                SupportPolygonLimit.from_vertices(
+                SupportPolygonLimit.from_coplanar_contact_points(
                     self.floating, "universe", _SQUARE
                 ),
                 self.floating,
@@ -367,7 +425,7 @@ class TestSupportPolygonLimit(unittest.TestCase):
             The CoM's x after the step.
         """
         configuration = self._configuration(self.cart, np.array([q]))
-        limit = SupportPolygonLimit.from_vertices(
+        limit = SupportPolygonLimit.from_coplanar_contact_points(
             self.cart, "universe", _SQUARE, margin=0.05, **kwargs
         )
         task = ComTask(cost=1.0)
